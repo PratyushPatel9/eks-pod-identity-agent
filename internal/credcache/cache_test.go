@@ -173,7 +173,11 @@ func TestCache_Ttls(t *testing.T) {
 		wantEviction time.Duration
 	}{
 		{"IMDS refreshes at imdsRefreshInterval when below renewalTtl", credentials.SourceIMDS, 6 * time.Hour, imdsRefreshInterval, expiring.NoExpiration},
-		{"Auth Service short creds", credentials.SourceAuthService, 2 * time.Hour, 2 * time.Hour, 2 * time.Hour},
+		{"Auth Service creds shorter than renewalTtl renew renewalMargin before expiry", credentials.SourceAuthService, 2 * time.Hour, 2*time.Hour - renewalMargin, 2 * time.Hour},
+		{"Auth Service role-chained creds renew renewalMargin before expiry", credentials.SourceAuthService, 59 * time.Minute, 44 * time.Minute, 59 * time.Minute},
+		{"Auth Service creds just over twice renewalMargin renew renewalMargin before expiry", credentials.SourceAuthService, 2*renewalMargin + time.Minute, renewalMargin + time.Minute, 2*renewalMargin + time.Minute},
+		{"Auth Service creds at twice renewalMargin renew at expiry", credentials.SourceAuthService, 2 * renewalMargin, 2 * renewalMargin, 2 * renewalMargin},
+		{"Auth Service creds too short for renewalMargin renew at expiry", credentials.SourceAuthService, 15 * time.Minute, 15 * time.Minute, 15 * time.Minute},
 		{"Auth Service long creds capped by renewalTtl", credentials.SourceAuthService, 6 * time.Hour, 3 * time.Hour, 6 * time.Hour},
 	}
 
@@ -199,15 +203,15 @@ func TestCache_Ttls(t *testing.T) {
 }
 
 // TestCache_Store_SchedulesRefreshAndEviction verifies an Auth Service entry
-// refreshes at the earlier of its expiry and the renewal TTL, and is evicted at
-// its expiry.
+// refreshes at the earlier of renewalMargin before its expiry and the renewal
+// TTL, and is evicted at its expiry.
 func TestCache_Store_SchedulesRefreshAndEviction(t *testing.T) {
 	tests := []struct {
 		name        string
 		credsDur    time.Duration
 		wantRefresh time.Duration
 	}{
-		{"credentials shorter than the renewal TTL refresh at expiry", time.Hour, time.Hour},
+		{"credentials shorter than the renewal TTL refresh renewalMargin before expiry", time.Hour, time.Hour - renewalMargin},
 		{"credentials longer than the renewal TTL refresh at the renewal TTL", 6 * time.Hour, 3 * time.Hour},
 	}
 
@@ -648,6 +652,32 @@ func TestCache_Refresh_WithoutRequest_KeepsTheEntry(t *testing.T) {
 	_, refresh, expiration, _ := c.items.GetWithRenewExpiry("pod")
 	g.Expect(refresh.Before(expiration)).To(BeTrue())
 	g.Expect(expiration).To(BeTemporally("~", old.Credentials.Expiration.Time, time.Second))
+}
+
+// TestCache_Refresh_FailureTooCloseToExpiryDropsTheEntry proves a failed
+// refresh drops credentials too close to expiry to keep serving, instead of
+// leaving them due for another refresh on every sweep until they're evicted.
+func TestCache_Refresh_FailureTooCloseToExpiryDropsTheEntry(t *testing.T) {
+	g := NewWithT(t)
+	var mu sync.Mutex
+	now := time.Now()
+	c := newTestCacheWith(Opts{
+		Delegate: failing(errors.New("eks auth down"), "Down", false),
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	})
+	e := entryExpiringIn(time.Hour, authMetadata)
+	g.Expect(c.Store(context.Background(), "pod", e)).To(Succeed())
+
+	mu.Lock()
+	now = e.Credentials.Expiration.Time.Add(-DefaultMinCredentialTtl / 2)
+	mu.Unlock()
+	c.onRefresh("pod", e)
+
+	g.Expect(c.contains("pod", e)).To(BeFalse())
 }
 
 // TestCache_Refresh_FailureAfterAChange proves what a failed refresh does when
